@@ -289,7 +289,7 @@ def test_probe_reasoning_negative(monkeypatch):
     monkeypatch.setattr("requests.post", lambda *a, **kw: FakeResp(200, ok_payload("2")))
     c = LLMAPIClient(api_key="k", api_base="http://x", model="m")
     caps = c._probe_reasoning({}, 5)
-    assert caps == {"reasoning": False, "reasoning_effort_options": None}
+    assert caps == {"reasoning": False, "reasoning_effort_options": None, "thinking_disable": None}
 
 
 def test_probe_reasoning_effort_unsupported(monkeypatch):
@@ -529,6 +529,61 @@ def test_probe_thinking_disable_ignored_when_still_reasoning(monkeypatch):
     assert caps.get("thinking_disable") is False
 
 
+def test_probe_thinking_disable_unknown_on_failure(monkeypatch):
+    """探测：关闭思考请求非 200 → 三态为 None（未知），不误报为"不支持"或"支持" """
+    def fake_post(url, headers=None, json=None, timeout=None, **kw):
+        if (json or {}).get("thinking"):
+            return FakeResp(400, {"error": "unknown param"})
+        reasoning_payload = {
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "2",
+                                     "reasoning_content": "..."}}]}
+        return FakeResp(200, reasoning_payload)
+    monkeypatch.setattr("requests.post", fake_post)
+    c = LLMAPIClient(api_key="k", api_base="http://x", model="m")
+    caps = c._probe_reasoning({}, 5)
+    assert caps["reasoning"] is True
+    assert caps.get("thinking_disable") is None
+
+
+def test_connection_msg_honest_thinking_unsupported(monkeypatch):
+    """测试连接结果：确认不支持关闭思考时明确告知（而非沉默或说"可能"）"""
+    def fake_post(url, headers=None, json=None, timeout=None, **kw):
+        if (json or {}).get("thinking"):
+            p = {"choices": [{"index": 0, "finish_reason": "stop",
+                              "message": {"role": "assistant", "content": "2",
+                                          "reasoning": "仍思考"}}]}
+            return FakeResp(200, p)
+        reasoning_payload = {
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "2",
+                                     "reasoning_content": "..."}}]}
+        return FakeResp(200, reasoning_payload)
+    monkeypatch.setattr("requests.post", fake_post)
+    c = LLMAPIClient(api_key="k", api_base="http://x", model="m")
+    ok, msg, latency, caps = c.test_connection(probe=True)
+    assert ok
+    assert "不支持关闭思考" in msg
+    assert "（支持关闭思考）" not in msg
+
+
+def test_connection_msg_thinking_unknown_does_not_claim(monkeypatch):
+    """测试连接结果：能力未知（None）时不得宣称"支持/不支持"关闭思考"""
+    def fake_post(url, headers=None, json=None, timeout=None, **kw):
+        if (json or {}).get("thinking"):
+            return FakeResp(500, {"error": "boom"})
+        reasoning_payload = {
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "2",
+                                     "reasoning_content": "..."}}]}
+        return FakeResp(200, reasoning_payload)
+    monkeypatch.setattr("requests.post", fake_post)
+    c = LLMAPIClient(api_key="k", api_base="http://x", model="m")
+    ok, msg, latency, caps = c.test_connection(probe=True)
+    assert ok
+    assert "关闭思考" not in msg  # 未知时不宣称支持与否
+
+
 # ---- 断点 bug A/B 回归 ----
 
 class FakeVSWithDelete(FakeVS):
@@ -645,3 +700,52 @@ def test_scene_failure_discard_clears_partial_and_stops():
         wf.generate_chapter(1, "初入都市", max_tokens=16000, target_words=600, beats=BEATS3)
     assert "discard" in seen_opts[0]
     assert "chapter_partial_1" not in wf.vs.extra  # 全部已生成内容被丢弃
+
+
+# ---- 按评审改写：节拍框架内逐场景重写（rewrite_mode） ----
+
+def test_revise_chapter_uses_beats_scene_rewrite():
+    """有已保存节拍 → 按场景重写：逐场景 prompt 含评审意见，不删原文、不落盘断点"""
+    wf = make_wf(["改写场景一。" * 100, "改写场景二。" * 100, "改写场景三。" * 100])
+    wf.vs = FakeVSWithDelete()
+    wf.vs.extra["chapter_beats_1"] = BEATS3
+    result = wf.revise_chapter(1, "初入都市", "原文正文内容。", "评审意见：节奏太慢")
+    assert "改写场景一" in result and "改写场景三" in result
+    assert len(wf.api.prompts) == 3  # 逐场景调用
+    assert "评审意见" in wf.api.prompts[0]  # 评审意见注入每个场景
+    assert "第 1/3 个场景" in wf.api.prompts[0]
+    # 不动原文：不删除旧章节数据、不落盘断点
+    assert ("chapter", "chapter_1") not in wf.vs.deleted
+    assert "chapter_partial_1" not in wf.vs.extra
+
+
+def test_revise_chapter_single_shot_without_beats():
+    """无已保存节拍 → 单次改写，行为与原来一致"""
+    wf = make_wf(["改写后的整章正文。" * 300])
+    result = wf.revise_chapter(1, "初入都市", "原文正文内容。", "评审意见：对话质量差")
+    assert "改写后的整章正文" in result
+    assert len(wf.api.prompts) == 1
+    assert "评审意见" in wf.api.prompts[0]
+
+
+def test_revise_chapter_single_shot_with_unparsable_beats():
+    """有节拍文本但解析不出多场景 → 单次改写，节拍作为结构约束注入 prompt"""
+    wf = make_wf(["改写后的整章正文。" * 300])
+    wf.vs.extra["chapter_beats_1"] = "第一章概要：主角进城。"
+    result = wf.revise_chapter(1, "初入都市", "原文正文内容。", "评审意见：节奏太慢")
+    assert "改写后的整章正文" in result
+    assert "场景节拍" in wf.api.prompts[0]  # 节拍作为约束注入
+
+
+def test_revise_chapter_rewrite_failure_cancel_keeps_original():
+    """逐场景重写中途失败 → 取消：不落盘断点、不删原文，抛 ChapterPaused"""
+    def confirm(msg, opts):
+        assert [o["action"] for o in opts] == ["retry", "cancel"]  # 改写模式无断点选项
+        return "cancel"
+    wf = make_wf(["改写场景一。" * 100, RuntimeError("API返回空内容")], confirm=confirm)
+    wf.vs = FakeVSWithDelete()
+    wf.vs.extra["chapter_beats_1"] = BEATS3
+    with pytest.raises(ChapterPaused, match="已取消"):
+        wf.revise_chapter(1, "初入都市", "原文正文内容。", "评审意见：节奏太慢")
+    assert "chapter_partial_1" not in wf.vs.extra
+    assert ("chapter", "chapter_1") not in wf.vs.deleted

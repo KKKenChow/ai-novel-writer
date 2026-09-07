@@ -1954,12 +1954,17 @@ class FullNovelWorkflow:
         return beats
     
     def _generate_chapter_by_beats(self, chapter_num, chapter_title, beats_text, context_text,
-                                   pacing_instruction, anti_rush, target_words, max_tokens, temperature) -> str:
+                                   pacing_instruction, anti_rush, target_words, max_tokens, temperature,
+                                   rewrite_mode: bool = False) -> str:
         """按场景卡逐段生成：每个场景一次 API 调用，带前文末尾保持连贯，最后拼接。
         断点保护：每完成一个场景立即落盘（extra/chapter_partial_N）；场景失败时
-        通过 on_confirm 询问用户：重试 / 稍后继续（保留断点） / 取消（已生成场景存为草稿）。"""
+        通过 on_confirm 询问用户：重试 / 稍后继续（保留断点） / 取消（已生成场景存为草稿）。
+        rewrite_mode=True：按评审意见在节拍框架内重写——不走断点续写、不删除旧章节数据、
+        不落盘断点（改写结果整体交付，由调用方决定是否替换原文）。"""
         beats = self.parse_beats(beats_text)
         if not beats:
+            if rewrite_mode:
+                raise ValueError("场景节拍解析失败，无法按节拍重写")
             logger.warning("细纲解析失败，回退到一次性生成")
             return self._generate_chapter_single(
                 chapter_num, chapter_title, context_text, pacing_instruction,
@@ -1978,72 +1983,81 @@ class FullNovelWorkflow:
             beat_max_tokens = min(int(beat_max_tokens * 3), self.api.MAX_TOKENS_LIMIT)
         logger.info(f"按细纲生成：{len(beats)} 个场景，每场景约 {words_per_beat} 字，beat_max_tokens={beat_max_tokens}")
 
-        # ---- 断点检测：同章同细纲的未完成进度可续写 ----
         partial_key = f"chapter_partial_{chapter_num}"
         parts = []
-        partial = self.vs.load_extra_data(partial_key)
-        # 比对前归一化空白，避免 trim/换行差异导致断点被误判为不匹配
-        saved_beats = (partial.get("beats_text") or "").strip() if partial else ""
-        if partial and saved_beats == beats_text.strip() and partial.get("parts"):
-            saved = partial["parts"]
-            choice = self._confirm(
-                f"检测到第{chapter_num}章有未完成进度（已生成 {len(saved)}/{len(beats)} 个场景），是否从断点续写？",
-                [{"action": "resume", "label": "从断点续写"},
-                 {"action": "resume_later", "label": "稍后决定（保留进度）"},
-                 {"action": "restart", "label": "放弃进度，从头生成"}])
-            if choice == "resume":
-                parts = list(saved)
-                logger.info(f"第{chapter_num}章从断点续写：已完成 {len(parts)}/{len(beats)} 场景")
-                self._report(f"第{chapter_num}章：从断点续写（已完成 {len(parts)}/{len(beats)} 场景）")
-            elif choice in (None, "resume_later"):
-                # 前端断开或用户点关闭：安全暂停，绝不能把未响应误判为“从头生成”
-                logger.info(f"第{chapter_num}章断点决策暂停：已完成 {len(saved)}/{len(beats)} 场景")
-                self._report(f"第{chapter_num}章：已暂停，断点进度已保留")
-                raise ChapterPaused(
-                    f"已暂停：第{chapter_num}章断点进度已保留（{len(saved)}/{len(beats)} 场景），稍后生成该章时可继续选择")
-            else:
+        if not rewrite_mode:
+            # ---- 断点检测：同章同细纲的未完成进度可续写 ----
+            partial = self.vs.load_extra_data(partial_key)
+            # 比对前归一化空白，避免 trim/换行差异导致断点被误判为不匹配
+            saved_beats = (partial.get("beats_text") or "").strip() if partial else ""
+            if partial and saved_beats == beats_text.strip() and partial.get("parts"):
+                saved = partial["parts"]
+                choice = self._confirm(
+                    f"检测到第{chapter_num}章有未完成进度（已生成 {len(saved)}/{len(beats)} 个场景），是否从断点续写？",
+                    [{"action": "resume", "label": "从断点续写"},
+                     {"action": "resume_later", "label": "稍后决定（保留进度）"},
+                     {"action": "restart", "label": "放弃进度，从头生成"}])
+                if choice == "resume":
+                    parts = list(saved)
+                    logger.info(f"第{chapter_num}章从断点续写：已完成 {len(parts)}/{len(beats)} 场景")
+                    self._report(f"第{chapter_num}章：从断点续写（已完成 {len(parts)}/{len(beats)} 场景）")
+                elif choice in (None, "resume_later"):
+                    # 前端断开或用户点关闭：安全暂停，绝不能把未响应误判为“从头生成”
+                    logger.info(f"第{chapter_num}章断点决策暂停：已完成 {len(saved)}/{len(beats)} 场景")
+                    self._report(f"第{chapter_num}章：已暂停，断点进度已保留")
+                    raise ChapterPaused(
+                        f"已暂停：第{chapter_num}章断点进度已保留（{len(saved)}/{len(beats)} 场景），稍后生成该章时可继续选择")
+                else:
+                    self.vs.save_extra_data(partial_key, None)
+                    logger.info(f"第{chapter_num}章放弃断点进度，从头生成")
+            elif partial and partial.get("parts") and self.on_confirm is not None:
+                # 细纲已变更但旧断点仍有进度：不再静默丢弃，交由用户决定（Web 交互路径）
+                saved = partial["parts"]
+                choice = self._confirm(
+                    f"检测到第{chapter_num}章有旧断点进度（已完成 {len(saved)} 个场景），但与当前场景节拍不一致。\n"
+                    f"继续使用旧断点会按当前节拍重新生成（旧进度作废）。",
+                    [{"action": "restart", "label": "放弃旧断点，从头生成"},
+                     {"action": "resume_later", "label": "稍后决定（保留进度）"}])
+                if choice in (None, "resume_later"):
+                    logger.info(f"第{chapter_num}章旧断点保留（节拍不一致，用户暂停）")
+                    raise ChapterPaused(
+                        f"已暂停：第{chapter_num}章旧断点进度已保留（{len(saved)} 个场景），"
+                        f"恢复原来的场景节拍后可从断点续写")
                 self.vs.save_extra_data(partial_key, None)
-                logger.info(f"第{chapter_num}章放弃断点进度，从头生成")
-        elif partial and partial.get("parts") and self.on_confirm is not None:
-            # 细纲已变更但旧断点仍有进度：不再静默丢弃，交由用户决定（Web 交互路径）
-            saved = partial["parts"]
-            choice = self._confirm(
-                f"检测到第{chapter_num}章有旧断点进度（已完成 {len(saved)} 个场景），但与当前场景节拍不一致。\n"
-                f"继续使用旧断点会按当前节拍重新生成（旧进度作废）。",
-                [{"action": "restart", "label": "放弃旧断点，从头生成"},
-                 {"action": "resume_later", "label": "稍后决定（保留进度）"}])
-            if choice in (None, "resume_later"):
-                logger.info(f"第{chapter_num}章旧断点保留（节拍不一致，用户暂停）")
-                raise ChapterPaused(
-                    f"已暂停：第{chapter_num}章旧断点进度已保留（{len(saved)} 个场景），"
-                    f"恢复原来的场景节拍后可从断点续写")
-            self.vs.save_extra_data(partial_key, None)
-            logger.info(f"第{chapter_num}章节拍已变更，用户确认放弃旧断点")
-        elif partial:
-            # 非交互路径（CLI/测试/批量）：细纲已变更，旧断点作废
-            self.vs.save_extra_data(partial_key, None)
+                logger.info(f"第{chapter_num}章节拍已变更，用户确认放弃旧断点")
+            elif partial:
+                # 非交互路径（CLI/测试/批量）：细纲已变更，旧断点作废
+                self.vs.save_extra_data(partial_key, None)
 
-        # 断点决策已完成（继续/重来），此处才删除旧章节内容
-        self._delete_stale_chapter(chapter_num)
+        if not rewrite_mode:
+            # 断点决策已完成（继续/重来），此处才删除旧章节内容
+            self._delete_stale_chapter(chapter_num)
 
         def _save_partial():
+            # 改写模式不落盘断点（改写结果整体交付，不参与断点续写体系）
+            if rewrite_mode:
+                return
             self.vs.save_extra_data(partial_key, {
                 "chapter_num": chapter_num, "title": chapter_title,
                 "beats_text": beats_text, "parts": parts,
             })
 
+        verb = "重写" if rewrite_mode else "生成"
         for i, beat in enumerate(beats):
             if i < len(parts):
                 continue  # 断点续写：跳过已完成场景
             # 用户取消检查点：场景间及时止损（断点已逐场景落盘，取消不丢进度）
             if getattr(self.api, "cancel_check", None) and self.api.cancel_check():
                 _save_partial()
+                if rewrite_mode:
+                    raise GenerationCancelled(
+                        f"已取消：第{chapter_num}章本轮改写已停止（已重写 {len(parts)}/{len(beats)} 场景），原文未被修改")
                 raise GenerationCancelled(f"已取消：第{chapter_num}章进度已保存（{len(parts)}/{len(beats)} 场景）")
             prev_tail = ""
             if parts:
                 prev_tail = f"\n\n【前文末尾】\n{(''.join(parts))[-1200:]}\n\n请紧接前文继续，不要重复已写内容。"
 
-            prompt = f"""你正在写小说第 {chapter_num} 章 "{chapter_title}"。本章已按场景卡规划好，你只负责写**第 {i+1}/{len(beats)} 个场景**的正文。
+            prompt = f"""你正在{verb}小说第 {chapter_num} 章 "{chapter_title}"。本章已按场景卡规划好，你只负责{verb}**第 {i+1}/{len(beats)} 个场景**的内容。
 
 {context_text}
 {pacing_instruction}
@@ -2066,7 +2080,7 @@ class FullNovelWorkflow:
 正文："""
             # 单场景生成 + 失败时的用户决策循环
             while True:
-                self._report(f"第{chapter_num}章：正在生成场景 {i+1}/{len(beats)}…")
+                self._report(f"第{chapter_num}章：正在{verb}场景 {i+1}/{len(beats)}…")
                 try:
                     part = self.api.generate(prompt, step="chapter", temperature=temperature,
                                              max_tokens=beat_max_tokens, stream_callback=self.on_token, reasoning_callback=self.on_reasoning)
@@ -2075,10 +2089,20 @@ class FullNovelWorkflow:
                     logger.info(f"场景 {i+1}/{len(beats)} 完成，{len(part)} 字")
                     break
                 except Exception as e:
-                    logger.error(f"第{chapter_num}章场景 {i+1}/{len(beats)} 生成失败: {e}")
+                    logger.error(f"第{chapter_num}章场景 {i+1}/{len(beats)} {verb}失败: {e}")
                     _save_partial()
                     if self.on_confirm is None:
                         raise  # 无交互回调（CLI/测试）：保持原有行为，直接抛错（断点已保存）
+                    if rewrite_mode:
+                        # 改写模式无断点/草稿语义：进度不落盘，取消即放弃本轮改写
+                        action = self._confirm(
+                            f"第{chapter_num}章场景 {i+1}/{len(beats)} 重写失败：\n{str(e)[:300]}",
+                            [{"action": "retry", "label": "重试本场景"},
+                             {"action": "cancel", "label": "取消（放弃本轮改写）"}])
+                        if action == "retry":
+                            continue
+                        raise ChapterPaused(
+                            f"已取消：第{chapter_num}章本轮按评审改写已停止，原文未被修改。失败原因：{str(e)[:150]}")
                     action = self._confirm(
                         f"第{chapter_num}章场景 {i+1}/{len(beats)} 生成失败：\n{str(e)[:300]}\n\n"
                         f"已完成的 {len(parts)} 个场景进度已保存。",
@@ -2105,8 +2129,9 @@ class FullNovelWorkflow:
                         f"已暂停：第{chapter_num}章进度已保存（{len(parts)}/{len(beats)} 场景），"
                         f"下次生成该章时可从断点续写。失败原因：{str(e)[:150]}")
 
-        # 整章完成，清除断点
-        self.vs.save_extra_data(partial_key, None)
+        # 整章完成，清除断点（改写模式从未落盘，无需清理）
+        if not rewrite_mode:
+            self.vs.save_extra_data(partial_key, None)
         return "\n\n".join(parts)
 
     @staticmethod
@@ -2824,11 +2849,30 @@ class FullNovelWorkflow:
         return review
     
     def revise_chapter(self, chapter_num: int, chapter_title: str, content: str, review: str, max_tokens: int = 2000) -> str:
-        """根据评审意见改写章节正文"""
+        """根据评审意见改写章节正文。
+        有已保存的场景节拍（chapter_beats_N）时：在节拍框架内逐场景重写（复用按场景生成，
+        不删除原文/不落盘断点）；无节拍或无法解析时：单次改写，节拍文本作为结构约束注入。"""
+        beats = (self.vs.load_extra_data(f"chapter_beats_{chapter_num}", "") or "").strip()
+        scene_beats = self.parse_beats(beats) if beats else []
+        if len(scene_beats) >= 2:
+            # ---- 按评审意见在节拍框架内逐场景重写 ----
+            if not chapter_title.strip():
+                chapter_title = (self.get_outline_chapter_titles().get(chapter_num, "")
+                                 or f"第{chapter_num}章")
+            ctx = self._build_chapter_context(chapter_num, chapter_title, "")
+            context_text = ctx["context_text"]
+            context_text += (f"\n\n【本次按评审意见重写的要求（必须逐条落实，并保持场景节拍的结构与顺序）】\n"
+                             f"{review.strip()}\n")
+            return self._generate_chapter_by_beats(
+                chapter_num, chapter_title, beats, context_text,
+                ctx["phase_config"]["pacing_instruction"], ctx["anti_rush"],
+                max(500, len(content)), max_tokens, 0.7, rewrite_mode=True)
+
+        # ---- 无节拍/无法解析：单次改写 ----
         # 输出长度需覆盖原文
         needed = min(int(len(content) * 1.8) + 500, self.api.MAX_TOKENS_LIMIT)
         max_tokens = max(max_tokens, needed)
-        
+
         prompt = f"""你是一位资深小说编辑。请根据评审意见改写第 {chapter_num} 章 "{chapter_title}" 的正文。
 
 【评审意见】
@@ -2844,7 +2888,12 @@ class FullNovelWorkflow:
 - 直接输出改写后的正文，不要解释
 
 改写后正文："""
-        
+        if beats:
+            # 有节拍文本但无法解析为多场景：作为结构约束注入，要求保持场景顺序
+            prompt = prompt.replace(
+                "【改写要求】",
+                f"【场景节拍（改写必须保持以下场景的结构与先后顺序）】\n{beats}\n\n【改写要求】")
+
         return self.api.generate(prompt, step="chapter", temperature=0.7, max_tokens=max_tokens, stream_callback=self.on_token, reasoning_callback=self.on_reasoning)
 
     def _characters_brief(self, max_len: int = 2000) -> str:

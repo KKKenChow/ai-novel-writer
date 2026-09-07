@@ -428,8 +428,15 @@ async function refreshProviders() {
       nameI.value = p.name; keyI.value = p.api_key || ""; baseI.value = p.api_base || ""; modelI.value = p.model || "";
       maxOutI.value = p.max_output || "";
       tdI.checked = !!p.thinking_disabled;
+      const tdHint = tdWrap.querySelector(".field-hint");
       if (p.reasoning && p.thinking_disable === false) {
-        tdWrap.querySelector(".field-hint").textContent = "⚠️ 上次测试探测：该接口可能不支持关闭思考（勾选后仍会输出思考内容时会有告警提示）";
+        // 探测已确认：发送关闭思考参数后仍输出思考 → 确定性表达（不写"可能"）
+        tdHint.textContent = p.thinking_disabled
+          ? "⚠️ 已确认该接口不支持关闭思考（测试探测：发送关闭思考参数后仍输出思考内容）。勾选不会生效，生成预算已自动放大，建议取消勾选。"
+          : "⚠️ 该接口不支持关闭思考（测试探测已确认），勾选「关闭思考」也不会生效。";
+      } else if (p.reasoning && p.thinking_disabled && p.thinking_disable !== true) {
+        // 勾选了但能力未知（未探测/探测失败）→ 诚实告知未确认
+        tdHint.textContent = "⚠️ 该接口的「关闭思考」能力尚未通过测试连接确认，勾选可能不生效。建议先点「测试连接」验证。";
       }
       const opts = ["", ...(p.reasoning_effort_options || [])];
       effortSel.innerHTML = opts.map(o => `<option value="${o}" ${o === (p.reasoning_effort || "") ? "selected" : ""}>${o || "默认（不传参）"}</option>`).join("");

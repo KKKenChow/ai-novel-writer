@@ -625,7 +625,8 @@ def _run_generation(task_id: str, novel_id: str, step: str, params: dict):
             trunc_warn = "⚠️ 输出达到 token 上限被截断（finish_reason=length），建议调大该步骤 max_tokens"
             result_payload["warning"] = (result_payload.get("warning", "") + "；" + trunc_warn).strip("；")
         if getattr(client, "thinking_disable_ignored", False):
-            td_warn = "⚠️ 已请求关闭思考，但模型仍在输出思考内容——该服务商可能不支持 thinking 参数"
+            td_warn = ("⚠️ 该服务商不支持关闭思考：发送关闭思考参数后模型仍输出思考内容，"
+                        "参数未生效。生成预算已自动放大，思考不会挤掉正文。")
             result_payload["warning"] = (result_payload.get("warning", "") + "；" + td_warn).strip("；")
             # 自愈：该服务商实际不关闭思考 → 写回能力标记，后续任务自动按"思考开启"放大预算
             if provider and provider.get("name"):
@@ -818,7 +819,8 @@ def test_provider(p: ProviderIn):
     # 探测成功 → 把能力信息写回已有同名配置（reasoning / 支持的思考强度档位）
     if ok and p.name and user_config.get_provider(p.name):
         fields = {"reasoning": caps.get("reasoning", False),
-                  "thinking_disable": bool(caps.get("thinking_disable"))}
+                  # 三态如实写回：True 支持 / False 不支持 / None 未知（不把未知误报成不支持）
+                  "thinking_disable": caps.get("thinking_disable")}
         if caps.get("reasoning_effort_options"):
             fields["reasoning_effort_options"] = caps["reasoning_effort_options"]
             # 当前所选强度不在支持列表中 → 清空，避免发送无效参数

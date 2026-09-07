@@ -368,8 +368,11 @@ class LLMAPIClient:
                     opts = caps.get("reasoning_effort_options")
                     msg += " 🧠推理模型"
                     msg += f"（支持思考强度: {'/'.join(opts)}）" if opts else "（不支持调整思考强度）"
-                    if caps.get("thinking_disable"):
+                    if caps.get("thinking_disable") is True:
                         msg += "（支持关闭思考）"
+                    elif caps.get("thinking_disable") is False:
+                        # 诚实表达：探测已确认发送关闭思考参数后仍输出思考
+                        msg += "（⚠️ 不支持关闭思考：发送关闭思考参数后仍输出思考内容，勾选不会生效）"
             return True, msg, latency, caps
         except requests.exceptions.Timeout:
             return False, f"连接超时（>{timeout}s）", (time.time() - start) * 1000, caps
@@ -379,8 +382,10 @@ class LLMAPIClient:
             return False, f"测试失败：{str(e)[:120]}", (time.time() - start) * 1000, caps
 
     def _probe_reasoning(self, headers: Dict, timeout: int) -> Dict:
-        """探测是否为推理模型及思考强度支持情况。所有失败静默降级为"非推理"。"""
-        caps = {"reasoning": False, "reasoning_effort_options": None}
+        """探测是否为推理模型及思考强度支持情况。所有失败静默降级为"非推理"。
+        caps["thinking_disable"] 三态：True 确认支持 / False 确认不支持（发送关闭思考
+        参数后仍输出思考）/ None 未知（未探测或探测失败），避免把"未知"误报成"不支持"。"""
+        caps = {"reasoning": False, "reasoning_effort_options": None, "thinking_disable": None}
         base = {
             "model": self.model,
             "messages": [{"role": "user", "content": "1+1=?"}],
@@ -411,23 +416,26 @@ class LLMAPIClient:
         except Exception:
             pass
         # 探测是否支持关闭思考（thinking.type=disabled，DeepSeek/豆包系格式）。
-        # 不仅要参数被接受（HTTP 200），还必须真的不再输出思考——部分网关接受但忽略该参数
+        # 不仅要参数被接受（HTTP 200），还必须真的不再输出思考——部分网关接受但忽略该参数。
+        # 三态：200 且无思考 → True；200 但仍有思考 → False；请求失败/非 200/解析失败 → None（未知）
         try:
             resp = requests.post(self.api_url, headers=headers,
                                  json={**base, "thinking": {"type": "disabled"}}, timeout=timeout)
             if resp.status_code == 200:
-                caps["thinking_disable"] = True
                 try:
                     res = resp.json()
                     choice = (res.get("choices") or [{}])[0]
                     msg = choice.get("message") or {}
                     details = (res.get("usage") or {}).get("completion_tokens_details") or {}
-                    if self._reasoning_text(msg) or (details.get("reasoning_tokens") or 0) > 0:
-                        caps["thinking_disable"] = False
+                    still_reasoning = bool(self._reasoning_text(msg)
+                                           or (details.get("reasoning_tokens") or 0) > 0)
+                    caps["thinking_disable"] = not still_reasoning
                 except Exception:
-                    pass
+                    caps["thinking_disable"] = None
+            else:
+                caps["thinking_disable"] = None
         except Exception:
-            pass
+            caps["thinking_disable"] = None
         return caps
 
     def generate(self, prompt: str, step: str = "", stream_callback=None,
