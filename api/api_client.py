@@ -4,12 +4,15 @@
 """
 import os
 import time
+import uuid
 import requests
 import json
 import logging
 from typing import List, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
+
+APP_VERSION = "1.0.0"
 
 class LLMAPIClient:
     # 本次会话累计用量统计（token）
@@ -48,6 +51,10 @@ class LLMAPIClient:
         self.last_finish_reason = None
         # 最近一次调用是否在请求关闭思考后仍输出了思考内容（参数未生效信号）
         self.thinking_disable_ignored = False
+        # opencode go 请求头的会话标识（仅 opencode.ai 端点附加）；
+        # None 时惰性生成并在实例生命周期内复用
+        self.session_id: Optional[str] = None
+        self._fallback_session_id: Optional[str] = None
         # skill 注入回调：由外部注入，签名 fn(prompt: str, step: str) -> str
         self.skill_provider = None
         # 实例级用量统计（避免多客户端/多会话共享类属性串数据）
@@ -65,6 +72,21 @@ class LLMAPIClient:
             data["reasoning_effort"] = self.reasoning_effort
         if self.thinking_disabled:
             data["thinking"] = {"type": "disabled"}
+
+    def _build_headers(self, session_override: Optional[str] = None) -> Dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+            "User-Agent": f"ai-novel-writer/{APP_VERSION} (opencode-go-client)",
+        }
+        if "opencode.ai" in self.api_url:
+            session_id = session_override or self.session_id
+            if not session_id:
+                if not self._fallback_session_id:
+                    self._fallback_session_id = f"anw-{uuid.uuid4().hex[:12]}"
+                session_id = self._fallback_session_id
+            headers["x-opencode-session"] = session_id
+        return headers
 
     @staticmethod
     def _reasoning_text(msg: Dict) -> str:
@@ -120,11 +142,8 @@ class LLMAPIClient:
             logger.warning(f"max_tokens={max_tokens} 超过模型上限 {self.MAX_TOKENS_LIMIT}，自动截断")
             max_tokens = self.MAX_TOKENS_LIMIT
 
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}"
-        }
-        
+        headers = self._build_headers()
+
         data = {
             "model": self.model,
             "messages": messages,
@@ -235,10 +254,7 @@ class LLMAPIClient:
         reasoning_callback: 推理模型的思考过程（reasoning_content）逐段回调。"""
         if max_tokens > self.MAX_TOKENS_LIMIT:
             max_tokens = self.MAX_TOKENS_LIMIT
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}"
-        }
+        headers = self._build_headers()
         data = {
             "model": self.model,
             "messages": messages,
@@ -338,10 +354,7 @@ class LLMAPIClient:
             return False, "未填写 API Key", 0.0, caps
         if not self.api_url:
             return False, "未填写 API Base URL", 0.0, caps
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}"
-        }
+        headers = self._build_headers(session_override="anw-healthcheck")
         data = {
             "model": self.model,
             "messages": [{"role": "user", "content": "ping"}],

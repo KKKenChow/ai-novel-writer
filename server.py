@@ -231,6 +231,8 @@ def _run_generation(task_id: str, novel_id: str, step: str, params: dict):
                 t["model"] = client.model
         # 取消检查：任务被标记 cancelled 时，API 层在 chunk 级/请求前中断
         client.cancel_check = lambda: TASKS.get(task_id, {}).get("cancelled", False)
+        # opencode go 会话标识：同一本小说的任务共享 session，提升服务端提示词缓存命中
+        client.session_id = f"anw-novel-{novel_id}"
         # progress 事件 payload 统一为对象 {msg, stage?, stage_total?, phase?}，兼容纯文本回调
         workflow.on_progress = lambda msg, **fields: emit("progress", {"msg": msg, **fields})
         # 黄金开篇会生成两个版本，逐字流会造成两个版本文本混在一起，只用进度提示
